@@ -1,5 +1,10 @@
 import {check} from '@augment-vir/assert';
-import {type AnyObject, awaitedForEach, type MaybePromise} from '@augment-vir/common';
+import {
+    type AnyObject,
+    awaitedForEach,
+    getObjectTypedKeys,
+    type MaybePromise,
+} from '@augment-vir/common';
 
 /**
  * Output from {@link PrismaValueMapper}.
@@ -32,44 +37,117 @@ export type PrismaValueMapper = (value: unknown) => MaybePromise<MappedPrismaVal
 export async function mapPrismaValues(
     value: unknown,
     mappers: ReadonlyArray<PrismaValueMapper>,
-    parent?: Readonly<{
-        parentValue: AnyObject;
-        childKey: PropertyKey;
-    }>,
 ): Promise<void> {
     if (!mappers.length) {
         return;
     }
 
+    const pendingMappers: Promise<void>[] = [];
+    try {
+        walkValues({
+            value,
+            mappers,
+            pendingMappers,
+        });
+    } catch (error) {
+        /**
+         * Async mappers started before the throw would otherwise reject with no handler, which
+         * crashes Node.
+         */
+        await Promise.allSettled(pendingMappers);
+        throw error;
+    }
+
+    if (pendingMappers.length) {
+        await Promise.all(pendingMappers);
+    }
+}
+
+type ValueParent = Readonly<{
+    parentValue: AnyObject;
+    childKey: PropertyKey;
+}>;
+
+/**
+ * Walks synchronously and only collects promises from async mappers. Awaiting every value instead
+ * runs one long chain of microtasks, which never yields to the event loop, so a large query result
+ * blocks the whole process until it is done.
+ */
+function walkValues({
+    value,
+    mappers,
+    pendingMappers,
+    parent,
+}: Readonly<{
+    value: unknown;
+    mappers: ReadonlyArray<PrismaValueMapper>;
+    pendingMappers: Promise<void>[];
+    parent?: ValueParent | undefined;
+}>) {
     if (check.isArray(value)) {
-        await Promise.all(
-            value.map(async (innerValue, index) => {
-                return mapPrismaValues(innerValue, mappers, {
+        value.forEach((innerValue, index) => {
+            walkValues({
+                value: innerValue,
+                mappers,
+                pendingMappers,
+                parent: {
                     childKey: index,
                     parentValue: value,
-                });
-            }),
-        );
-    } else if (check.isPlainObject(value)) {
-        await Promise.all(
-            Object.entries(value).map(
-                async ([
-                    childKey,
-                    innerValue,
-                ]) => {
-                    return await mapPrismaValues(innerValue, mappers, {
-                        parentValue: value,
-                        childKey,
-                    });
                 },
-            ),
-        );
+            });
+        });
+    } else if (check.isPlainObject(value)) {
+        getObjectTypedKeys(value).forEach((childKey) => {
+            walkValues({
+                value: value[childKey],
+                mappers,
+                pendingMappers,
+                parent: {
+                    parentValue: value,
+                    childKey,
+                },
+            });
+        });
     } else if (parent) {
-        await awaitedForEach(mappers, async (mapper) => {
-            const output = await mapper(value);
-            if (output) {
-                parent.parentValue[parent.childKey] = output.replacement;
+        mappers.some((mapper, mapperIndex) => {
+            const output = mapper(value);
+            if (check.isPromiseLike(output)) {
+                pendingMappers.push(
+                    finishAsyncMappers({
+                        value,
+                        parent,
+                        firstOutput: output,
+                        remainingMappers: mappers.slice(mapperIndex + 1),
+                    }),
+                );
+                return true;
             }
+
+            applyMappedValue(output, parent);
+            return false;
         });
     }
+}
+
+function applyMappedValue(output: MappedPrismaValue, parent: ValueParent) {
+    if (output) {
+        parent.parentValue[parent.childKey] = output.replacement;
+    }
+}
+
+async function finishAsyncMappers({
+    value,
+    parent,
+    firstOutput,
+    remainingMappers,
+}: Readonly<{
+    value: unknown;
+    parent: ValueParent;
+    firstOutput: Promise<MappedPrismaValue>;
+    remainingMappers: ReadonlyArray<PrismaValueMapper>;
+}>) {
+    applyMappedValue(await firstOutput, parent);
+    await awaitedForEach(remainingMappers, async (mapper) => {
+        applyMappedValue(await mapper(value), parent);
+    });
 }
