@@ -139,21 +139,19 @@ function createDirContentsPatch(
         ]): string | undefined => {
             const beforeContents = dirContentsBefore?.[filePath];
 
-            if (check.isObject(afterContents)) {
-                return createDirContentsPatch(
-                    check.isObject(beforeContents) ? beforeContents : undefined,
-                    afterContents,
-                );
-            } else {
-                const beforeString: string = check.isObject(beforeContents)
-                    ? ''
-                    : beforeContents || '';
+            if (check.isString(afterContents)) {
+                const beforeString: string = check.isString(beforeContents) ? beforeContents : '';
 
                 if (beforeString === afterContents) {
                     return undefined;
                 } else {
                     return createPatch(filePath, beforeString, afterContents);
                 }
+            } else {
+                return createDirContentsPatch(
+                    check.isString(beforeContents) ? undefined : beforeContents,
+                    afterContents,
+                );
             }
         },
         check.isTruthy,
